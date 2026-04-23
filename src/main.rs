@@ -94,8 +94,20 @@ enum Commands {
         content_file: String,
     },
 
-    /// Register llmwiki as an MCP server in Claude Desktop config
-    SetupClaude,
+    /// Register llmwiki as an MCP server for Claude Desktop and/or Claude Code
+    SetupClaude {
+        /// Configure for Claude Desktop only
+        #[arg(long)]
+        desktop: bool,
+
+        /// Configure for Claude Code only
+        #[arg(long)]
+        code: bool,
+
+        /// (Claude Code) Add to global ~/.claude/settings.json instead of local .mcp.json
+        #[arg(long)]
+        global: bool,
+    },
 }
 
 #[tokio::main]
@@ -299,8 +311,21 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
             mcp::run_mcp_server(wiki_root).await?;
         }
 
-        Commands::SetupClaude => {
-            setup_claude_desktop(&wiki_root)?;
+        Commands::SetupClaude {
+            desktop,
+            code,
+            global,
+        } => {
+            // If neither --desktop nor --code specified, do both
+            let do_desktop = desktop || !code;
+            let do_code = code || !desktop;
+
+            if do_desktop {
+                setup_claude_desktop(&wiki_root)?;
+            }
+            if do_code {
+                setup_claude_code(&wiki_root, global)?;
+            }
         }
     }
 
@@ -334,21 +359,30 @@ fn claude_desktop_config_path() -> Result<PathBuf> {
     }
 }
 
-fn setup_claude_desktop(wiki_root: &PathBuf) -> Result<()> {
-    let config_path = claude_desktop_config_path()?;
-
-    // Resolve the binary path
+fn resolve_binary_and_wiki(wiki_root: &PathBuf) -> Result<(PathBuf, PathBuf)> {
     let binary_path = std::env::current_exe()
         .context("Failed to determine binary path")?
         .canonicalize()
         .context("Failed to canonicalize binary path")?;
-
     let wiki_root_abs = std::fs::canonicalize(wiki_root)
         .with_context(|| format!("Wiki root not found: {}", wiki_root.display()))?;
+    Ok((binary_path, wiki_root_abs))
+}
 
-    // Read existing config or start fresh
+fn mcp_server_entry(binary_path: &PathBuf, wiki_root_abs: &PathBuf) -> serde_json::Value {
+    serde_json::json!({
+        "command": binary_path.to_string_lossy(),
+        "args": ["serve", "--wiki-root", wiki_root_abs.to_string_lossy()]
+    })
+}
+
+fn upsert_mcp_server(
+    config_path: &PathBuf,
+    server_name: &str,
+    entry: serde_json::Value,
+) -> Result<bool> {
     let mut config: serde_json::Value = if config_path.exists() {
-        let data = std::fs::read_to_string(&config_path)
+        let data = std::fs::read_to_string(config_path)
             .with_context(|| format!("Failed to read {}", config_path.display()))?;
         serde_json::from_str(&data)
             .with_context(|| format!("Invalid JSON in {}", config_path.display()))?
@@ -356,7 +390,6 @@ fn setup_claude_desktop(wiki_root: &PathBuf) -> Result<()> {
         serde_json::json!({})
     };
 
-    // Ensure mcpServers object exists
     if config.get("mcpServers").is_none() {
         config["mcpServers"] = serde_json::json!({});
     }
@@ -365,33 +398,67 @@ fn setup_claude_desktop(wiki_root: &PathBuf) -> Result<()> {
         .as_object_mut()
         .ok_or_else(|| anyhow!("mcpServers is not an object"))?;
 
-    // Check if llmwiki is already configured
-    let already_exists = servers.contains_key("llmwiki");
+    let already_exists = servers.contains_key(server_name);
+    servers.insert(server_name.to_string(), entry);
 
-    // Set the llmwiki entry
-    servers.insert(
-        "llmwiki".to_string(),
-        serde_json::json!({
-            "command": binary_path.to_string_lossy(),
-            "args": ["serve", "--wiki-root", wiki_root_abs.to_string_lossy()]
-        }),
-    );
-
-    // Write back
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create {}", parent.display()))?;
     }
 
     let formatted = serde_json::to_string_pretty(&config)?;
-    std::fs::write(&config_path, formatted)
+    std::fs::write(config_path, formatted)
         .with_context(|| format!("Failed to write {}", config_path.display()))?;
 
-    if already_exists {
-        println!("Updated llmwiki in {}", config_path.display());
+    Ok(already_exists)
+}
+
+fn setup_claude_code(wiki_root: &PathBuf, global: bool) -> Result<()> {
+    let (binary_path, wiki_root_abs) = resolve_binary_and_wiki(wiki_root)?;
+    let entry = mcp_server_entry(&binary_path, &wiki_root_abs);
+
+    // Derive a unique server name from wiki folder name
+    let wiki_name = wiki_root_abs
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("llmwiki");
+    let server_name = format!("llmwiki-{}", wiki_name);
+
+    if global {
+        // Write to ~/.claude/settings.json
+        let home = std::env::var("HOME").context("HOME not set")?;
+        let config_path = PathBuf::from(home)
+            .join(".claude")
+            .join("settings.json");
+
+        let already_exists = upsert_mcp_server(&config_path, &server_name, entry)?;
+
+        let action = if already_exists { "Updated" } else { "Added" };
+        println!("{} {} in {}", action, server_name, config_path.display());
     } else {
-        println!("Added llmwiki to {}", config_path.display());
+        // Write .mcp.json in the wiki root
+        let config_path = wiki_root_abs.join(".mcp.json");
+
+        let already_exists = upsert_mcp_server(&config_path, "llmwiki", entry)?;
+
+        let action = if already_exists { "Updated" } else { "Created" };
+        println!("{} {}", action, config_path.display());
     }
+
+    println!("  command: {}", binary_path.display());
+    println!("  wiki-root: {}", wiki_root_abs.display());
+    Ok(())
+}
+
+fn setup_claude_desktop(wiki_root: &PathBuf) -> Result<()> {
+    let config_path = claude_desktop_config_path()?;
+    let (binary_path, wiki_root_abs) = resolve_binary_and_wiki(wiki_root)?;
+    let entry = mcp_server_entry(&binary_path, &wiki_root_abs);
+
+    let already_exists = upsert_mcp_server(&config_path, "llmwiki", entry)?;
+
+    let action = if already_exists { "Updated" } else { "Added" };
+    println!("{} llmwiki in {}", action, config_path.display());
     println!("  command: {}", binary_path.display());
     println!("  wiki-root: {}", wiki_root_abs.display());
     println!("\nRestart Claude Desktop to pick up the changes.");
