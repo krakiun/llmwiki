@@ -248,7 +248,6 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
 
             println!("{}", search::format_results(&results));
         }
-        }
 
         Commands::Read { path, section } => {
             let abs_path = wiki_root.join(&path);
