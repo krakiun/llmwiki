@@ -1,9 +1,15 @@
 [package]
 name = "llmwiki"
-version = "0.1.0"
-edition = "2021"
+version = "0.2.0"
+edition = "2026"
 authors = ["llmwiki Contributors"]
 description = "A local-first wiki search and indexing tool"
+license = "MIT"
+homepage = "https://krakiun.com"
+repository = "https://github.com/krakiun/llmwiki"
+keywords = ["wiki", "search", "mcp", "llm", "knowledge-base"]
+categories = ["command-line-utilities", "text-processing"]
+exclude = ["wiki/", "llmwiki"]
 
 [[bin]]
 name = "llmwiki"

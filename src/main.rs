@@ -48,18 +48,18 @@ enum Commands {
         tag: Option<String>,
     },
 
-    /// Search the wiki
+    /// Search the wiki (default: hybrid keyword + semantic)
     Search {
         /// Search query
         query: String,
 
-        /// Use semantic vector search (Phase 03)
+        /// Use keyword-only search (BM25, no semantic)
+        #[arg(long)]
+        keyword: bool,
+
+        /// Use semantic-only vector search
         #[arg(long)]
         semantic: bool,
-
-        /// Use hybrid keyword + semantic search (Phase 03)
-        #[arg(long)]
-        hybrid: bool,
     },
 
     /// Read a wiki page
@@ -196,100 +196,58 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
 
         Commands::Search {
             query,
+            keyword,
             semantic,
-            hybrid,
         } => {
-            if semantic {
-                let raw = crate::semantic::semantic_search(&wiki_root, &query, 10)?;
-                if raw.is_empty() {
-                    println!("No results found for \"{}\".", query);
-                    return Ok(());
-                }
-                let all_meta = indexer::load_meta(&wiki_root)?;
-                let meta_map: HashMap<String, indexer::FileMeta> =
-                    all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-                let results: Vec<search::SearchResult> = raw
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (path, score))| {
-                        let description = meta_map
-                            .get(&path)
-                            .map(|m| m.description.clone())
-                            .unwrap_or_default();
-                        search::SearchResult {
-                            rank: i + 1,
-                            path,
-                            score,
-                            description,
-                            match_locations: vec![],
-                        }
-                    })
-                    .collect();
-                println!("{}", search::format_results(&results));
-            } else if hybrid {
-                let kw_raw = inverted::keyword_search(&wiki_root, &query, 10)?;
-                let sem_raw = crate::semantic::semantic_search(&wiki_root, &query, 10)?;
-                let merged = search::rrf_merge(&kw_raw, &sem_raw, 60.0);
-                if merged.is_empty() {
-                    println!("No results found for \"{}\".", query);
-                    return Ok(());
-                }
-                let all_meta = indexer::load_meta(&wiki_root)?;
-                let meta_map: HashMap<String, indexer::FileMeta> =
-                    all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-                let results: Vec<search::SearchResult> = merged
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (path, score))| {
-                        let description = meta_map
-                            .get(&path)
-                            .map(|m| m.description.clone())
-                            .unwrap_or_default();
-                        let match_locations =
-                            inverted::get_match_locations(&wiki_root, &path, &query);
-                        search::SearchResult {
-                            rank: i + 1,
-                            path,
-                            score,
-                            description,
-                            match_locations,
-                        }
-                    })
-                    .collect();
-                println!("{}", search::format_results(&results));
+            let all_meta = indexer::load_meta(&wiki_root)?;
+            let meta_map: HashMap<String, indexer::FileMeta> =
+                all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
+
+            let raw: Vec<(String, f32)> = if keyword {
+                // Keyword-only (BM25)
+                inverted::keyword_search(&wiki_root, &query, 10)?
+            } else if semantic {
+                // Semantic-only (vector)
+                crate::semantic::semantic_search(&wiki_root, &query, 10)?
             } else {
-                let raw = inverted::keyword_search(&wiki_root, &query, 10)?;
-                if raw.is_empty() {
-                    println!("No results found for \"{}\".", query);
-                    return Ok(());
-                }
+                // Hybrid (default): RRF fusion of keyword + semantic
+                let kw_raw = inverted::keyword_search(&wiki_root, &query, 10)
+                    .unwrap_or_default();
+                let sem_raw = crate::semantic::semantic_search(&wiki_root, &query, 10)
+                    .unwrap_or_default();
+                search::rrf_merge(&kw_raw, &sem_raw, 60.0)
+            };
 
-                let all_meta = indexer::load_meta(&wiki_root)?;
-                let meta_map: HashMap<String, indexer::FileMeta> =
-                    all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-
-                let results: Vec<search::SearchResult> = raw
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (path, score))| {
-                        let description = meta_map
-                            .get(&path)
-                            .map(|m| m.description.clone())
-                            .unwrap_or_default();
-                        let match_locations =
-                            inverted::get_match_locations(&wiki_root, &path, &query);
-                        search::SearchResult {
-                            rank: i + 1,
-                            path,
-                            score,
-                            description,
-                            match_locations,
-                        }
-                    })
-                    .collect();
-
-                println!("{}", search::format_results(&results));
+            if raw.is_empty() {
+                println!("No results found for \"{}\".", query);
+                return Ok(());
             }
+
+            let results: Vec<search::SearchResult> = raw
+                .into_iter()
+                .enumerate()
+                .map(|(i, (path, score))| {
+                    let description = meta_map
+                        .get(&path)
+                        .map(|m| m.description.clone())
+                        .unwrap_or_default();
+                    let match_locations = if !semantic {
+                        inverted::get_match_locations(&wiki_root, &path, &query)
+                    } else {
+                        vec![]
+                    };
+                    search::SearchResult {
+                        rank: i + 1,
+                        path,
+                        score,
+                        description,
+                        match_locations,
+                    }
+                })
+                .collect();
+
+            println!("{}", search::format_results(&results));
+        }
         }
 
         Commands::Read { path, section } => {
