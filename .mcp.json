@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "llmwiki": {
+      "args": [
+        "serve",
+        "--wiki-root",
+        "/Users/admin/Documents/GitHub/llm-wiki"
+      ],
+      "command": "/Users/admin/.cargo/bin/llmwiki"
+    }
+  }
+}

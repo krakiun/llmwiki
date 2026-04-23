@@ -33,14 +33,14 @@ sources: [secretariat-unirea-feb2026.md]
 
 ## Clasa a XII-a A (profil matematică-informatică)
 
-| Ora | Luni | Marți | Miercuri | Joi | Vineri |
-|-----|------|-------|----------|-----|--------|
-| 8:00–8:50 | Matematică (Lupu) | Informatică (Vrabie) | Română (Dănilă) | Matematică (Lupu) | Fizică (Georgescu*) |
-| 9:00–9:50 | Informatică (Vrabie) | Matematică (Lupu) | Informatică (Vrabie) | Fizică (Georgescu*) | Matematică (Lupu) |
-| 10:00–10:50 | Română (Dănilă) | Fizică (Georgescu*) | Matematică (Lupu) | Informatică (Vrabie) | Română (Dănilă) |
-| 11:00–11:50 | Engleză (Mitrea) | Română (Dănilă) | Engleză (Mitrea) | Logică (Popa) | Informatică (Vrabie) |
-| 12:00–12:50 | Economie (Tănase) | Sport (Chiriac) | Dirigenție (Lupu) | Sport (Chiriac) | Economie (Tănase) |
-| 13:00–13:50 | Filosofie (Popa) | Economie (Tănase) | — | Engleză (Mitrea) | — |
+| Ora         | Luni                 | Marți                | Miercuri             | Joi                  | Vineri               |
+| ----------- | -------------------- | -------------------- | -------------------- | -------------------- | -------------------- |
+| 6:00–8:50   | Matematică (Lupu)    | Informatică (Vrabie) | Română (Dănilă)      | Matematică (Lupu)    | Fizică (Georgescu*)  |
+| 9:00–9:50   | Informatică (Vrabie) | Matematică (Lupu)    | Informatică (Vrabie) | Fizică (Georgescu*)  | Matematică (Lupu)    |
+| 10:00–10:50 | Română (Dănilă)      | Fizică (Georgescu*)  | Matematică (Lupu)    | Informatică (Vrabie) | Română (Dănilă)      |
+| 11:00–11:50 | Engleză (Mitrea)     | Română (Dănilă)      | Engleză (Mitrea)     | Logică (Popa)        | Informatică (Vrabie) |
+| 12:00–12:50 | Economie (Tănase)    | Sport (Chiriac)      | Dirigenție (Lupu)    | Sport (Chiriac)      | Economie (Tănase)    |
+| 13:00–13:50 | Filosofie (Popa)     | Economie (Tănase)    | —                    | Engleză (Mitrea)     | —                    |
 
 **Sala:** Corp B, etaj 1, sala 108 (laborator informatică — joi în sala 203)
 **Diriginte:** prof. Lupu Constantin

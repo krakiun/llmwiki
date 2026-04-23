@@ -224,6 +224,12 @@ llmwiki serve   # starts MCP server + file watcher
 
 ---
 
+## Video Tutorial
+
+[![Video Tutorial](https://img.youtube.com/vi/B9_UeykFmdE/maxresdefault.jpg)](https://www.youtube.com/watch?v=B9_UeykFmdE)
+
+---
+
 ## Credits
 
 This project is a direct response to Andrej Karpathy's [llm-wiki.md](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern. The core idea — persistent, compounding knowledge compiled by an LLM — is his. We just solved the retrieval problem that makes it viable at scale.
