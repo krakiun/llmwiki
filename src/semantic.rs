@@ -18,9 +18,10 @@ pub fn model_dir() -> PathBuf {
 }
 
 pub fn load_embedding_model() -> Result<TextEmbedding> {
-    eprintln!("Downloading embedding model (first run only)...");
     TextEmbedding::try_new(
-        InitOptions::new(EmbeddingModel::AllMiniLML6V2).with_cache_dir(model_dir()),
+        InitOptions::new(EmbeddingModel::AllMiniLML6V2)
+            .with_cache_dir(model_dir())
+            .with_show_download_progress(false),
     )
     .context("Failed to load embedding model")
 }
