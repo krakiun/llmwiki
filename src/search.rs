@@ -16,6 +16,9 @@ pub struct SearchResult {
     /// True when this page has been superseded by a newer page.
     #[serde(default, skip_serializing_if = "is_false")]
     pub superseded: bool,
+    /// Which wiki this result comes from (omitted in single-wiki mode).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wiki_name: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -31,6 +34,9 @@ pub fn format_results(results: &[SearchResult]) -> String {
         }
 
         let mut tags = String::new();
+        if let Some(ref wiki) = result.wiki_name {
+            tags.push_str(&format!("  [wiki:{}]", wiki));
+        }
         if let Some(h) = result.graph_hop {
             tags.push_str(&format!("  [+{} via graph]", h));
         }
@@ -148,6 +154,7 @@ mod tests {
             graph_hop: None,
             tier: None,
             superseded: false,
+            wiki_name: None,
         }];
         let out = format_results(&results);
         assert!(out.contains("[1] bio/photosynthesis.md  (score: 0.94)"));
@@ -166,6 +173,7 @@ mod tests {
             graph_hop: None,
             tier: None,
             superseded: false,
+            wiki_name: None,
         }];
         let out = format_results(&results);
         assert!(!out.contains("match at:"));
@@ -191,6 +199,7 @@ mod tests {
             graph_hop: None,
             tier: None,
             superseded: false,
+            wiki_name: None,
         }];
         let json = results_to_json(&results);
         assert!(json.is_array());

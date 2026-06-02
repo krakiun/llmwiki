@@ -1,3 +1,4 @@
+mod config;
 mod entities;
 mod graph;
 mod indexer;
@@ -91,17 +92,32 @@ enum Commands {
         section: Option<String>,
     },
 
-    /// Start the MCP server (Phase 05)
+    /// Start the MCP server (single wiki)
     Mcp,
 
     /// Watch for file changes and auto-index
     Watch,
 
-    /// Start the HTTP server (Phase 07)
+    /// Start the MCP server (supports multiple wikis via --wiki flags or registry)
     Serve {
-        /// Port to listen on
-        #[arg(long, default_value = "8080")]
-        port: u16,
+        /// Additional named wikis: name:path (can be repeated)
+        /// e.g. --wiki personal:/home/user/notes --wiki alpha:/home/user/code/alpha
+        #[arg(long = "wiki", value_name = "NAME:PATH")]
+        extra_wikis: Vec<String>,
+    },
+
+    /// Set the active wiki — all commands default to this until changed
+    ///
+    /// Example: llmwiki use alpha
+    Use {
+        /// Name of the wiki to activate (from `llmwiki wikis list`)
+        name: String,
+    },
+
+    /// Manage registered wikis (add, list, remove, set default)
+    Wikis {
+        #[command(subcommand)]
+        action: WikisAction,
     },
 
     /// Write a wiki page from a file (CLI testing only)
@@ -202,6 +218,18 @@ enum Commands {
     },
 }
 
+#[derive(Subcommand)]
+enum WikisAction {
+    /// Register a wiki: llmwiki wikis add <name> <path>
+    Add { name: String, path: PathBuf },
+    /// List all registered wikis
+    List,
+    /// Remove a wiki from the registry
+    Remove { name: String },
+    /// Set the default wiki
+    Default { name: String },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -219,10 +247,11 @@ async fn main() {
 async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
     match command {
         Commands::Init => {
+            // 1. Create .index/ directories
             indexer::ensure_index_dirs(&wiki_root)?;
             println!("Initialized .index/ in {}", wiki_root.display());
 
-            // Add .index/ reminder to .gitignore if not already present
+            // 2. Add .index/ to .gitignore
             let gitignore_path = wiki_root.join(".gitignore");
             let existing = if gitignore_path.exists() {
                 std::fs::read_to_string(&gitignore_path)?
@@ -238,6 +267,29 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
                 std::fs::write(&gitignore_path, content)?;
                 println!("Added .index/ to .gitignore");
             }
+
+            // 3. Register wiki in ~/.llmwiki/wikis.json
+            let wiki_abs = std::fs::canonicalize(&wiki_root)
+                .unwrap_or_else(|_| wiki_root.clone());
+            let mut cfg = config::WikisConfig::load();
+            let already_registered = cfg.wikis.values().any(|p| PathBuf::from(p) == wiki_abs);
+            if !already_registered {
+                let name = config::name_from_path(&wiki_abs);
+                cfg.add(&name, &wiki_abs)?;
+                println!("Registered as '{}' in ~/.llmwiki/wikis.json", name);
+                if cfg.wikis.len() == 1 {
+                    println!("(set as default wiki)");
+                }
+            } else {
+                println!("Wiki already registered in ~/.llmwiki/wikis.json");
+            }
+
+            // 4. Print next steps
+            println!("\nNext steps:");
+            println!("  llmwiki index          # build search index");
+            println!("  llmwiki watch          # auto-reindex on file changes");
+            println!("  llmwiki serve          # start MCP server for Claude");
+            println!("  llmwiki setup-claude   # configure Claude Code / Desktop");
         }
 
         Commands::Index { incremental } => {
@@ -357,6 +409,7 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
                         graph_hop: None,
                         tier,
                         superseded,
+                        wiki_name: None,
                     }
                 })
                 .collect();
@@ -384,6 +437,7 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
                             graph_hop: Some(hop),
                             tier,
                             superseded,
+                            wiki_name: None,
                         });
                     }
                 }
@@ -423,7 +477,8 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
         }
 
         Commands::Mcp => {
-            mcp::run_mcp_server(wiki_root).await?;
+            let name = config::name_from_path(&wiki_root);
+            mcp::run_mcp_server(vec![(name, wiki_root)]).await?;
         }
 
         Commands::Watch => {
@@ -438,14 +493,93 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
             println!("{}: {} (reindexed: {})", action, result.path, result.reindexed);
         }
 
-        Commands::Serve { .. } => {
-            let wiki_root_watcher = wiki_root.clone();
+        Commands::Serve { extra_wikis } => {
+            // Build the list of wikis: primary from --wiki-root, then extra --wiki flags,
+            // then fill from registry if no explicit --wiki-root was given.
+            let mut cfg = config::WikisConfig::load();
+
+            // Primary wiki: from --wiki-root or registry default
+            let primary_path = wiki_root.clone();
+            let primary_name = config::name_from_path(&primary_path);
+
+            let mut wikis: Vec<(String, PathBuf)> = vec![(primary_name.clone(), primary_path.clone())];
+
+            // Add extra wikis from --wiki name:path flags
+            for spec in &extra_wikis {
+                if let Some((name, raw_path)) = spec.split_once(':') {
+                    let path = std::fs::canonicalize(raw_path)
+                        .unwrap_or_else(|_| PathBuf::from(raw_path));
+                    wikis.push((name.to_string(), path));
+                } else {
+                    eprintln!("Warning: --wiki '{}' ignored (expected name:path format)", spec);
+                }
+            }
+
+            // If primary was not explicitly given (i.e. it's current dir), supplement with registry
+            let current_dir = std::env::current_dir().unwrap_or_default();
+            if primary_path == current_dir {
+                for (name, path) in cfg.ordered() {
+                    if !wikis.iter().any(|(_, p)| *p == path) {
+                        wikis.push((name, path));
+                    }
+                }
+            }
+
+            // Auto-register primary wiki if not already in config
+            if !cfg.wikis.values().any(|p| PathBuf::from(p) == primary_path) {
+                let _ = cfg.add(&primary_name, &primary_path);
+            }
+
+            // Start file watcher for primary wiki
+            let wiki_root_watcher = primary_path.clone();
             std::thread::spawn(move || {
                 if let Err(e) = watcher::watch(&wiki_root_watcher) {
                     eprintln!("Watcher error: {:#}", e);
                 }
             });
-            mcp::run_mcp_server(wiki_root).await?;
+
+            eprintln!("Starting llmwiki MCP server with {} wiki(s):", wikis.len());
+            for (name, path) in &wikis {
+                eprintln!("  [{name}] {}", path.display());
+            }
+
+            mcp::run_mcp_server(wikis).await?;
+        }
+
+        Commands::Wikis { action } => {
+            let mut cfg = config::WikisConfig::load();
+            match action {
+                WikisAction::Add { name, path } => {
+                    cfg.add(&name, &path)?;
+                    println!("Registered wiki '{}' → {}", name, path.display());
+                    if cfg.default.as_deref() == Some(&name) {
+                        println!("(set as default)");
+                    }
+                }
+                WikisAction::List => {
+                    let ordered = cfg.ordered();
+                    if ordered.is_empty() {
+                        println!("No wikis registered. Use `llmwiki wikis add <name> <path>`.");
+                    } else {
+                        for (name, path) in &ordered {
+                            let marker = if cfg.default.as_deref() == Some(name) { " *" } else { "" };
+                            println!("  {}{} → {}", name, marker, path.display());
+                        }
+                        println!("\n* = default wiki");
+                    }
+                }
+                WikisAction::Remove { name } => {
+                    if cfg.remove(&name)? {
+                        println!("Removed wiki '{}'.", name);
+                    } else {
+                        println!("Wiki '{}' not found.", name);
+                    }
+                }
+                WikisAction::Default { name } => {
+                    cfg.set_default(&name)?;
+                    println!("Default wiki set to '{}'.", name);
+                }
+            }
         }
 
         Commands::Supersede { old_path, new_path } => {
