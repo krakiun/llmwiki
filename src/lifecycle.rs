@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::indexer::{FileMeta, MemoryTier};
+use crate::indexer::FileMeta;
 
 /// Return today's date as YYYY-MM-DD (UTC).
 pub fn today() -> String {

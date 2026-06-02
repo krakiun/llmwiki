@@ -582,6 +582,16 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
             }
         }
 
+        Commands::Use { name } => {
+            let cfg = config::WikisConfig::load();
+            if !cfg.wikis.contains_key(&name) {
+                let available = cfg.wikis.keys().cloned().collect::<Vec<_>>().join(", ");
+                anyhow::bail!("Wiki '{}' not registered. Available: {}", name, available);
+            }
+            config::set_current(&name)?;
+            println!("Active wiki set to '{}'.", name);
+        }
+
         Commands::Supersede { old_path, new_path } => {
             indexer::apply_supersession(&wiki_root, &old_path, &new_path)?;
             println!("Marked {} as superseded by {}.", old_path, new_path);
