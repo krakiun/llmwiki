@@ -1,6 +1,6 @@
 # llmwiki
 
-> A single binary that makes Karpathy's LLM Wiki pattern scale.
+> A single binary that makes Karpathy's LLM Wiki pattern scale — across projects, across machines, across time.
 
 ---
 
@@ -26,12 +26,6 @@ After that, the math breaks:
 ```
 
 The wiki becomes more valuable as it grows. The index makes it less usable as it grows. **The thing that was supposed to help becomes the bottleneck.**
-
-Karpathy himself acknowledged this:
-
-> *"Personally I prefer to ingest sources one at a time and stay involved."*
-
-Which is fine for a personal research project. Not fine if you want to index 10,000 internal documents, a legal corpus, a codebase, or anything that actually matters at scale.
 
 ---
 
@@ -66,37 +60,6 @@ The LLM gets 3 snippets (~150 tokens) and decides what to read in full. Context 
 
 ---
 
-## How It Works
-
-Every wiki page has a frontmatter block at the top:
-
-```markdown
----
-title: Photosynthesis
-description: How plants convert light to glucose via chlorophyll. C3/C4/CAM variants. Temperature sensitivity 25-35°C.
-confidence: 0.94
-updated: 2026-04-20
----
-
-# Photosynthesis
-
-Full content here...
-```
-
-The `description` field is what appears in search results — like a Google snippet. The LLM writes this when it creates or updates a page. Dense, precise, under 200 characters.
-
-`llmwiki` indexes these files and exposes three things:
-
-**1. Keyword search** via Tantivy (BM25, same engine behind many production search systems)
-
-**2. Semantic search** via fastembed + usearch (local embeddings, no API, no cloud)
-
-**3. Hybrid search** — both merged via Reciprocal Rank Fusion, best of both worlds
-
-The index lives in `.index/` — a generated cache that belongs in `.gitignore`. The markdown files are the source of truth. Human-readable, git-diffable, Obsidian-compatible.
-
----
-
 ## Architecture
 
 ```
@@ -109,6 +72,10 @@ your-wiki/
     vectors.usearch       ← semantic index, cosine similarity
     meta.jsonl            ← page metadata, descriptions, titles
     checksum.json         ← for incremental reindex
+
+~/.llmwiki/
+  wikis.json              ← registry of all your wikis
+  current.txt             ← active wiki (set by `llmwiki use`)
 ```
 
 The separation matters:
@@ -120,79 +87,6 @@ LLM layer:     MCP tools  →  search(), read(), write()
 ```
 
 LLM writes pages. Rust indexes them. Human reads in Obsidian. No one steps on anyone else.
-
----
-
-## MCP Integration
-
-`llmwiki` runs as an MCP server. Claude (or any MCP-compatible agent) gets five tools:
-
-| Tool      | What it does                                           |
-| --------- | ------------------------------------------------------ |
-| `search`  | Keyword, semantic, or hybrid search. Returns snippets. |
-| `read`    | Read a page or extract a specific section.             |
-| `write`   | Create or update a page. Auto-reindexes on write.      |
-| `reindex` | Rebuild the index. Incremental by default.             |
-| `list`    | List pages by path or tag.                             |
-
-The LLM never loads `index.md`. It never loads the full wiki. It asks, gets back pointers, decides what to read.
-
-```json
-{
-  "mcpServers": {
-    "llmwiki": {
-      "command": "llmwiki",
-      "args": ["serve", "--wiki-root", "/path/to/your/wiki"]
-    }
-  }
-}
-```
-
----
-
-## Why This Scales
-
-|                         | Karpathy pattern             | llmwiki                      |
-| ----------------------- | ---------------------------- | ----------------------------- |
-| Navigation              | Load `index.md` into context | `search()` tool, zero tokens  |
-| 100 pages               | ✅ Works well                 | ✅ Works well                  |
-| 1,000 pages             | ⚠️ index.md overflows context | ✅ Same performance            |
-| 10,000 pages            | ❌ Unusable                   | ✅ Same performance            |
-| Token cost per query    | Grows with wiki size         | Constant regardless of size   |
-| Contradiction tracking  | Manual lint pass             | `confidence` field + git diff |
-| Stale content detection | Periodic review              | `updated` field + git log     |
-| Source of truth         | LLM-generated prose          | Plain markdown, human-owned   |
-
----
-
-## What This Is Good For
-
-The LLM Wiki pattern — and by extension llmwiki — is most valuable for knowledge that **no LLM will ever know from training**:
-
-- Internal codebases and architectural decisions
-- Legal corpora with jurisdiction-specific interpretations
-- Medical protocols specific to an institution
-- Regulatory documents that change frequently
-- Competitive intelligence and market data
-- Anything your organization has generated that isn't public
-
-For these domains, the knowledge is private, the volume is large, and it changes constantly. RAG re-discovers from scratch on every query. llmwiki compiles once and keeps current.
-
----
-
-## Philosophy
-
-**Human-first.** Files are plain markdown. Open in Obsidian, VSCode, or `cat`. No lock-in, no proprietary format.
-
-**Git-friendly.** Content lives in `.md` files. `.index/` is in `.gitignore`. `git diff` shows exactly what the LLM changed and when. `git revert` if it did something wrong.
-
-**Offline.** No API keys. No cloud. Tantivy and usearch run on-device. fastembed downloads the embedding model once and caches it locally.
-
-**One binary.** `cargo install llmwiki`. Done.
-
-> *"The wiki is just a git repo of markdown files. You get version history, branching, and collaboration for free."* — Karpathy, llm-wiki.md
->
-> We kept that part. We just made the search not fall apart at scale.
 
 ---
 
@@ -215,12 +109,263 @@ cargo build --release
 ## Quick Start
 
 ```sh
+# In your wiki directory
 cd my-wiki
-llmwiki init
-llmwiki index
-llmwiki search "your query here"
-llmwiki serve   # starts MCP server + file watcher
+llmwiki init           # creates .index/, registers wiki, adds to .gitignore
+llmwiki index          # build the search index
+llmwiki serve          # start MCP server for Claude
+llmwiki setup-claude   # configure Claude Code or Claude Desktop
 ```
+
+---
+
+## CLI Reference
+
+### Wiki setup
+
+```sh
+llmwiki init [--wiki-root PATH]
+```
+
+Initializes a wiki in the current directory (or `--wiki-root`):
+- Creates `.index/` directory structure
+- Adds `.index/` to `.gitignore`
+- Registers the wiki in `~/.llmwiki/wikis.json` and sets it as default
+
+```sh
+llmwiki index [--incremental]
+```
+
+Builds (or updates) the search index. `--incremental` skips files whose content hash hasn't changed.
+
+```sh
+llmwiki watch
+```
+
+Watches for file changes and auto-reindexes in the background.
+
+---
+
+### Search
+
+```sh
+llmwiki search "query"              # hybrid (default): BM25 + semantic
+llmwiki search "query" --keyword    # keyword-only (BM25)
+llmwiki search "query" --semantic   # semantic vector search only
+llmwiki search "query" --graph      # expand results via wiki link graph
+llmwiki search "query" --graph --hops 2 --backlinks --similarity
+```
+
+---
+
+### Read & Write
+
+```sh
+llmwiki read path/to/page.md
+llmwiki read path/to/page.md --section "Background"
+```
+
+---
+
+### Multi-wiki management
+
+Register and manage multiple wikis from a central registry (`~/.llmwiki/wikis.json`):
+
+```sh
+llmwiki wikis add <name> <path>     # register a wiki
+llmwiki wikis list                  # list all registered wikis
+llmwiki wikis remove <name>         # unregister
+llmwiki wikis default <name>        # set default
+```
+
+Switch the active wiki (affects MCP tool defaults without restarting the server):
+
+```sh
+llmwiki use alpha     # all tools now default to "alpha" wiki
+llmwiki use personal  # switch back
+```
+
+---
+
+### MCP Server
+
+```sh
+# Start with all wikis from the registry
+llmwiki serve
+
+# Start with specific wikis (explicit subset)
+llmwiki serve --wiki personal:/home/user/notes --wiki alpha:/home/user/code/alpha
+```
+
+The `serve` command starts the MCP server. The active wiki (set by `llmwiki use`) determines which wiki tools default to when no `wiki` parameter is specified.
+
+---
+
+### Claude integration
+
+```sh
+llmwiki setup-claude             # configure both Claude Desktop and Claude Code
+llmwiki setup-claude --desktop   # Claude Desktop only (~/.config/claude-desktop/)
+llmwiki setup-claude --code      # Claude Code only (local .mcp.json)
+llmwiki setup-claude --code --global  # add to ~/.claude/settings.json instead
+```
+
+---
+
+### Memory & lifecycle
+
+```sh
+llmwiki session-start           # load working memory, stale pages, wiki stats
+llmwiki session-end "summary"   # save session summary to wiki/sessions/YYYY-MM-DD.md
+
+llmwiki decay                   # show confidence decay across all pages
+llmwiki stale [--threshold 0.3] # list pages below confidence threshold
+llmwiki promote path/page.md working   # set memory tier (working/episodic/semantic/procedural)
+llmwiki consolidate             # list pages ready to move to a higher tier
+
+llmwiki file-insight "question" "answer" [--score 0.9]  # save a Q&A as a wiki insight
+```
+
+---
+
+### Knowledge graph & entities
+
+```sh
+llmwiki entities                         # list all extracted entities
+llmwiki entities --type person           # filter: person|project|library|concept|file|decision|bug
+llmwiki entities --query "Redis"         # substring filter
+
+llmwiki supersede old/page.md new/page.md  # mark a page as replaced by another
+```
+
+---
+
+## MCP Tools (for Claude)
+
+When running as an MCP server, Claude gets these tools:
+
+| Tool            | Description                                                      |
+| --------------- | ---------------------------------------------------------------- |
+| `search`        | Keyword, semantic, or hybrid search. Returns ranked snippets.    |
+| `read`          | Read a full page or extract a section by heading.                |
+| `write`         | Create or update a page. Auto-reindexes on write.                |
+| `reindex`       | Rebuild the index (incremental by default).                      |
+| `list`          | List pages by path prefix or tag.                                |
+| `list_wikis`    | Show all registered wikis and which is active.                   |
+| `switch_wiki`   | Change the active wiki (same as `llmwiki use <name>`).           |
+| `session_start` | Load working memory, recent activity, stale pages, wiki stats.   |
+| `session_end`   | Save a session summary to `wiki/sessions/YYYY-MM-DD.md`.         |
+
+All tools that operate on content accept an optional `wiki` parameter:
+
+```
+search("Redis TTL bug")               → searches ALL wikis
+search("Redis TTL bug", wiki="alpha") → searches only "alpha"
+write("path.md", content, wiki="personal") → writes to "personal"
+```
+
+---
+
+## Multi-project workflow
+
+### Setup: one time per project
+
+```sh
+cd ~/code/alpha
+llmwiki init        # registers as "alpha" in ~/.llmwiki/wikis.json
+
+cd ~/code/beta
+llmwiki init        # registers as "beta" alongside "alpha"
+
+cd ~/notes
+llmwiki init        # registers as "notes"
+```
+
+### Per-project .mcp.json
+
+Create a `.mcp.json` in each project so Claude Code knows the primary wiki when it opens that directory:
+
+```json
+{
+  "mcpServers": {
+    "llmwiki": {
+      "command": "llmwiki",
+      "args": ["serve", "--wiki-root", "/Users/you/code/alpha"]
+    }
+  }
+}
+```
+
+`llmwiki setup-claude --code` generates this file automatically.
+
+### Switching context
+
+```sh
+llmwiki use alpha     # Claude's tools now default to alpha wiki
+llmwiki use personal  # switch context without restarting the server
+```
+
+Claude sees:
+
+```json
+{
+  "current_project": "alpha",
+  "context": [{ "wiki": "alpha", "working_memory": [...] }],
+  "other_wikis": [{ "wiki": "personal" }, { "wiki": "beta" }]
+}
+```
+
+---
+
+## Page format
+
+Every wiki page has a YAML frontmatter block:
+
+```markdown
+---
+title: Redis TTL Behavior
+description: TTL is key-level, not value-level. SET resets TTL to -1 (no expiry). GETSET preserves TTL. EXPIRE is idempotent.
+confidence: 0.91
+updated: 2026-06-01
+tags: [redis, caching, backend]
+tier: working
+---
+
+# Redis TTL Behavior
+
+Full content here...
+```
+
+- `description` — dense summary shown in search results (~200 chars max)
+- `confidence` — 0.0–1.0, decays over time, triggers stale alerts
+- `tier` — memory tier: `working` | `episodic` | `semantic` | `procedural`
+
+---
+
+## Why This Scales
+
+|                      | Karpathy pattern             | llmwiki                       |
+| -------------------- | ---------------------------- | ----------------------------- |
+| Navigation           | Load `index.md` into context | `search()` tool, zero tokens  |
+| 100 pages            | Works well                   | Works well                    |
+| 1,000 pages          | index.md overflows context   | Same performance              |
+| 10,000 pages         | Unusable                     | Same performance              |
+| Token cost per query | Grows with wiki size         | Constant regardless of size   |
+| Multiple projects    | One wiki per Claude instance | Cross-project, one server     |
+| Stale content        | Manual review                | `confidence` decay + alerts   |
+| Source of truth      | LLM-generated prose          | Plain markdown, git-tracked   |
+
+---
+
+## Philosophy
+
+**Human-first.** Files are plain markdown. Open in Obsidian, VSCode, or `cat`. No lock-in, no proprietary format.
+
+**Git-friendly.** Content lives in `.md` files. `.index/` is in `.gitignore`. `git diff` shows exactly what the LLM changed and when.
+
+**Offline.** No API keys. No cloud. Tantivy and usearch run on-device. fastembed downloads the embedding model once and caches it locally.
+
+**One binary.** `cargo install llmwiki`. Done.
 
 ---
 
@@ -233,8 +378,6 @@ llmwiki serve   # starts MCP server + file watcher
 ## Credits
 
 This project is a direct response to Andrej Karpathy's [llm-wiki.md](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) pattern. The core idea — persistent, compounding knowledge compiled by an LLM — is his. We just solved the retrieval problem that makes it viable at scale.
-
-The inverted index insight, the separation of human layer from search layer, and the single-binary constraint came from thinking hard about what Karpathy's pattern actually needed to work in production.
 
 ---
 
