@@ -7,6 +7,19 @@ pub struct SearchResult {
     pub score: f32,
     pub description: String,
     pub match_locations: Vec<(u32, String)>,
+    /// Number of graph hops from the nearest seed result (None = direct match).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_hop: Option<usize>,
+    /// Memory tier of this page (omitted when "working" to reduce noise).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tier: Option<String>,
+    /// True when this page has been superseded by a newer page.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub superseded: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
 }
 
 pub fn format_results(results: &[SearchResult]) -> String {
@@ -17,9 +30,20 @@ pub fn format_results(results: &[SearchResult]) -> String {
             output.push('\n');
         }
 
+        let mut tags = String::new();
+        if let Some(h) = result.graph_hop {
+            tags.push_str(&format!("  [+{} via graph]", h));
+        }
+        if result.superseded {
+            tags.push_str("  [SUPERSEDED]");
+        } else if let Some(ref tier) = result.tier {
+            if tier != "working" {
+                tags.push_str(&format!("  [{}]", tier));
+            }
+        }
         output.push_str(&format!(
-            "[{}] {}  (score: {:.2})\n",
-            result.rank, result.path, result.score
+            "[{}] {}  (score: {:.2}){}\n",
+            result.rank, result.path, result.score, tags
         ));
 
         let wrapped = wrap_text(&result.description, 72);
@@ -121,6 +145,9 @@ mod tests {
             score: 0.94,
             description: "How plants convert light to glucose.".to_string(),
             match_locations: vec![(67, "light".to_string())],
+            graph_hop: None,
+            tier: None,
+            superseded: false,
         }];
         let out = format_results(&results);
         assert!(out.contains("[1] bio/photosynthesis.md  (score: 0.94)"));
@@ -136,6 +163,9 @@ mod tests {
             score: 0.5,
             description: "A page.".to_string(),
             match_locations: vec![],
+            graph_hop: None,
+            tier: None,
+            superseded: false,
         }];
         let out = format_results(&results);
         assert!(!out.contains("match at:"));
@@ -158,6 +188,9 @@ mod tests {
             score: 1.0,
             description: "desc".to_string(),
             match_locations: vec![],
+            graph_hop: None,
+            tier: None,
+            superseded: false,
         }];
         let json = results_to_json(&results);
         assert!(json.is_array());

@@ -8,7 +8,7 @@ use rmcp::{
 };
 use serde::Deserialize;
 
-use crate::{indexer, inverted, parser, search, writer};
+use crate::{entities, graph, indexer, inverted, lifecycle, parser, search, writer};
 
 #[derive(Debug, Clone)]
 pub struct WikiServer {
@@ -23,6 +23,14 @@ pub struct SearchParams {
     pub mode: Option<String>,
     /// Maximum number of results to return (default: 5)
     pub top_k: Option<usize>,
+    /// Expand results by following wiki links in the graph (default: false)
+    pub graph: Option<bool>,
+    /// BFS depth for graph expansion (default: 1, requires graph: true)
+    pub hops: Option<usize>,
+    /// Also follow backlinks during graph expansion (default: false)
+    pub backlinks: Option<bool>,
+    /// Use semantic similarity edges in addition to wiki links (default: false)
+    pub similarity: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -55,44 +63,159 @@ pub struct ListParams {
     pub tag: Option<String>,
 }
 
+// ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Convert arbitrary text to a URL-safe slug (max 50 chars).
+fn slugify(s: &str) -> String {
+    let slug: String = s
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let parts: Vec<&str> = slug.split('-').filter(|p| !p.is_empty()).collect();
+    parts.join("-").chars().take(50).collect()
+}
+
+/// Build a minimal valid wiki frontmatter block.
+fn make_frontmatter(title: &str, description: &str, tags: &[String], confidence: f64) -> String {
+    let title = title.replace('"', "'");
+    let desc: String = description.replace('"', "'").chars().take(200).collect();
+    let tags_str = tags
+        .iter()
+        .map(|t| format!("  - {}", t))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "---\ntitle: \"{title}\"\ndescription: \"{desc}\"\ntags:\n{tags_str}\nconfidence: {confidence:.2}\n---\n"
+    )
+}
+
+// ── New lifecycle + entity params ────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SupersedeParams {
+    /// Path of the older page being replaced
+    pub old_path: String,
+    /// Path of the newer page that replaces it
+    pub new_path: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetStaleParams {
+    /// Confidence threshold — pages below this are considered stale (default: 0.3)
+    pub threshold: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PromoteTierParams {
+    /// Relative path to the wiki page
+    pub path: String,
+    /// Target memory tier: "working" | "episodic" | "semantic" | "procedural"
+    pub tier: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AddEntityParams {
+    /// Slug identifier, e.g. "react", "sarah-chen"
+    pub id: String,
+    /// Display name
+    pub name: String,
+    /// Type: person | project | library | concept | file | decision | bug
+    pub entity_type: String,
+    /// Key-value attributes, e.g. {"version": "18", "language": "JavaScript"}
+    pub attributes: Option<serde_json::Value>,
+    /// Wiki page where this entity was found
+    pub page: Option<String>,
+    /// Confidence score 0.0–1.0 (default: 0.7)
+    pub confidence: Option<f64>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct AddRelationshipParams {
+    /// Source entity id
+    pub source: String,
+    /// Target entity id
+    pub target: String,
+    /// Relationship type: uses | depends_on | contradicts | caused | fixed | supersedes | owns | mentioned_in | related_to | custom_string
+    pub relationship: String,
+    /// Confidence score 0.0–1.0 (default: 0.7)
+    pub confidence: Option<f64>,
+    /// Wiki page providing evidence for this relationship
+    pub page: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetEntitiesParams {
+    /// Filter by type: person | project | library | concept | file | decision | bug
+    pub entity_type: Option<String>,
+    /// Case-insensitive substring search across id, name, and attributes
+    pub query: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GraphTraverseParams {
+    /// Starting entity id
+    pub start: String,
+    /// Optional: only follow edges of this relationship type
+    pub relationship: Option<String>,
+    /// Maximum hops (default: 2)
+    pub max_hops: Option<usize>,
+}
+
+// ── Phase 2 params ────────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SessionEndParams {
+    /// What happened in this session — decisions, discoveries, bugs, patterns
+    pub summary: String,
+    /// Tags for the session page (default: ["session"])
+    pub tags: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ConsolidateParams {
+    /// Source tier to consolidate from: "working" | "episodic" | "semantic" (default: "working")
+    pub from_tier: Option<String>,
+    /// Max candidate pages to return (default: 20)
+    pub max_items: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct FileInsightParams {
+    /// The question or topic that was resolved
+    pub query: String,
+    /// The synthesized answer worth preserving
+    pub answer: String,
+    /// Quality score 0.0–1.0 (only filed if ≥ min_score)
+    pub score: f64,
+    /// Minimum score to file — default 0.7
+    pub min_score: Option<f64>,
+    /// Tags (default: ["insight"])
+    pub tags: Option<Vec<String>>,
+}
+
 #[tool(tool_box)]
 impl WikiServer {
     pub fn new(wiki_root: PathBuf) -> Self {
         Self { wiki_root }
     }
 
-    #[tool(description = "Search the wiki. mode: 'keyword' | 'semantic' | 'hybrid' (default). Returns JSON array of {rank, path, score, description} objects.")]
+    #[tool(description = "Search the wiki. mode: 'keyword'|'semantic'|'hybrid' (default). graph: expand via wiki links. hops: BFS depth (default 1). backlinks: also follow incoming links. similarity: use semantic similarity edges. Returns JSON array of {rank, path, score, description, graph_hop?}.")]
     fn search(&self, #[tool(aggr)] params: SearchParams) -> String {
         let top_k = params.top_k.unwrap_or(5);
         let mode = params.mode.as_deref().unwrap_or("hybrid");
+        let use_graph = params.graph.unwrap_or(false);
+        let hops = params.hops.unwrap_or(1);
+        let use_backlinks = params.backlinks.unwrap_or(false);
+        let use_similarity = params.similarity.unwrap_or(false);
 
-        let results: Vec<search::SearchResult> = match mode {
+        // Step 1: raw ranked scores per mode
+        let raw: Vec<(String, f32)> = match mode {
             "semantic" => {
                 #[cfg(feature = "semantic")]
                 {
                     match crate::semantic::semantic_search(&self.wiki_root, &params.query, top_k) {
-                        Ok(raw) => {
-                            let all_meta =
-                                indexer::load_meta(&self.wiki_root).unwrap_or_default();
-                            let meta_map: HashMap<String, indexer::FileMeta> =
-                                all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-                            raw.into_iter()
-                                .enumerate()
-                                .map(|(i, (path, score))| {
-                                    let description = meta_map
-                                        .get(&path)
-                                        .map(|m| m.description.clone())
-                                        .unwrap_or_default();
-                                    search::SearchResult {
-                                        rank: i + 1,
-                                        path,
-                                        score,
-                                        description,
-                                        match_locations: vec![],
-                                    }
-                                })
-                                .collect()
-                        }
+                        Ok(r) => r,
                         Err(e) => {
                             return serde_json::json!({"error": e.to_string()}).to_string()
                         }
@@ -103,77 +226,393 @@ impl WikiServer {
             }
             "keyword" => {
                 match inverted::keyword_search(&self.wiki_root, &params.query, top_k) {
-                    Ok(raw) => {
-                        let all_meta = indexer::load_meta(&self.wiki_root).unwrap_or_default();
-                        let meta_map: HashMap<String, indexer::FileMeta> =
-                            all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-                        raw.into_iter()
-                            .enumerate()
-                            .map(|(i, (path, score))| {
-                                let description = meta_map
-                                    .get(&path)
-                                    .map(|m| m.description.clone())
-                                    .unwrap_or_default();
-                                let match_locations = inverted::get_match_locations(
-                                    &self.wiki_root,
-                                    &path,
-                                    &params.query,
-                                );
-                                search::SearchResult {
-                                    rank: i + 1,
-                                    path,
-                                    score,
-                                    description,
-                                    match_locations,
-                                }
-                            })
-                            .collect()
-                    }
+                    Ok(r) => r,
                     Err(e) => return serde_json::json!({"error": e.to_string()}).to_string(),
                 }
             }
             _ => {
-                // hybrid (default): RRF fusion of keyword + semantic
-                let kw_raw =
-                    inverted::keyword_search(&self.wiki_root, &params.query, top_k)
-                        .unwrap_or_default();
+                let kw = inverted::keyword_search(&self.wiki_root, &params.query, top_k)
+                    .unwrap_or_default();
                 #[cfg(feature = "semantic")]
-                let sem_raw =
+                let sem =
                     crate::semantic::semantic_search(&self.wiki_root, &params.query, top_k)
                         .unwrap_or_default();
                 #[cfg(not(feature = "semantic"))]
-                let sem_raw: Vec<(String, f32)> = vec![];
-                let merged = search::rrf_merge(&kw_raw, &sem_raw, 60.0);
-
-                let all_meta = indexer::load_meta(&self.wiki_root).unwrap_or_default();
-                let meta_map: HashMap<String, indexer::FileMeta> =
-                    all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
-                merged
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, (path, score))| {
-                        let description = meta_map
-                            .get(&path)
-                            .map(|m| m.description.clone())
-                            .unwrap_or_default();
-                        let match_locations = inverted::get_match_locations(
-                            &self.wiki_root,
-                            &path,
-                            &params.query,
-                        );
-                        search::SearchResult {
-                            rank: i + 1,
-                            path,
-                            score,
-                            description,
-                            match_locations,
-                        }
-                    })
-                    .collect()
+                let sem: Vec<(String, f32)> = vec![];
+                search::rrf_merge(&kw, &sem, 60.0)
             }
         };
 
+        let all_meta = indexer::load_meta(&self.wiki_root).unwrap_or_default();
+        // Build graph before consuming all_meta into a HashMap
+        let page_graph = if use_graph {
+            Some(graph::build_graph_from_meta(&all_meta))
+        } else {
+            None
+        };
+        let meta_map: HashMap<String, indexer::FileMeta> =
+            all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
+
+        let is_semantic_only = mode == "semantic";
+
+        // Step 2: build direct SearchResult entries
+        let mut results: Vec<search::SearchResult> = raw
+            .iter()
+            .enumerate()
+            .map(|(i, (path, score))| {
+                let meta = meta_map.get(path);
+                let description = meta.map(|m| m.description.clone()).unwrap_or_default();
+                let match_locations = if !is_semantic_only {
+                    inverted::get_match_locations(&self.wiki_root, path, &params.query)
+                } else {
+                    vec![]
+                };
+                search::SearchResult {
+                    rank: i + 1,
+                    path: path.clone(),
+                    score: *score,
+                    description,
+                    match_locations,
+                    graph_hop: None,
+                    tier: meta.map(|m| m.tier.label().to_string()),
+                    superseded: meta.and_then(|m| m.superseded_by.as_ref()).is_some(),
+                }
+            })
+            .collect();
+
+        // Step 3: graph expansion
+        if let Some(pg) = page_graph {
+            let seed_set: std::collections::HashSet<&str> =
+                raw.iter().map(|(p, _)| p.as_str()).collect();
+            let expanded = graph::graph_expand(&pg, &raw, hops, use_backlinks, use_similarity);
+            for (path, score, hop) in expanded {
+                if !seed_set.contains(path.as_str()) {
+                    let description = meta_map
+                        .get(&path)
+                        .map(|m| m.description.clone())
+                        .unwrap_or_default();
+                    let tier = meta_map.get(&path).map(|m| m.tier.label().to_string());
+                    let superseded = meta_map.get(&path).and_then(|m| m.superseded_by.as_ref()).is_some();
+                    results.push(search::SearchResult {
+                        rank: 0,
+                        path,
+                        score,
+                        description,
+                        match_locations: vec![],
+                        graph_hop: Some(hop),
+                        tier,
+                        superseded,
+                    });
+                }
+            }
+            results.sort_by(|a, b| {
+                b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for (i, r) in results.iter_mut().enumerate() {
+                r.rank = i + 1;
+            }
+        }
+
         search::results_to_json(&results).to_string()
+    }
+
+    // ── Lifecycle tools ───────────────────────────────────────────────────────
+
+    #[tool(description = "Mark old_path as superseded by new_path. Updates both pages in the index. The superseded page will appear as [SUPERSEDED] in search results.")]
+    fn supersede(&self, #[tool(aggr)] params: SupersedeParams) -> String {
+        match indexer::apply_supersession(&self.wiki_root, &params.old_path, &params.new_path) {
+            Ok(()) => serde_json::json!({
+                "ok": true,
+                "old_path": params.old_path,
+                "new_path": params.new_path,
+            }).to_string(),
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    #[tool(description = "List pages whose effective confidence (after Ebbinghaus decay) is below threshold, or pages explicitly superseded. Returns JSON array of {path, tier, base_confidence, effective_confidence, days_since_update, is_stale}.")]
+    fn get_stale_pages(&self, #[tool(aggr)] params: GetStaleParams) -> String {
+        let threshold = params.threshold.unwrap_or(0.3);
+        match indexer::compute_decay_report(&self.wiki_root, threshold) {
+            Ok(report) => {
+                let stale: Vec<_> = report.iter()
+                    .filter(|r| r.is_stale)
+                    .map(|r| serde_json::json!({
+                        "path": r.path,
+                        "tier": r.tier,
+                        "base_confidence": r.base_confidence,
+                        "effective_confidence": r.effective_confidence,
+                        "days_since_update": r.days_since_update,
+                    }))
+                    .collect();
+                serde_json::to_string(&stale).unwrap_or_else(|_| "[]".to_string())
+            }
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    #[tool(description = "Promote or demote a wiki page to a memory tier. Tier controls decay rate: working (7d), episodic (30d), semantic (180d), procedural (365d).")]
+    fn promote_tier(&self, #[tool(aggr)] params: PromoteTierParams) -> String {
+        match indexer::MemoryTier::from_str(&params.tier) {
+            None => format!("Error: unknown tier '{}'. Use: working | episodic | semantic | procedural", params.tier),
+            Some(tier) => match indexer::set_tier(&self.wiki_root, &params.path, tier.clone()) {
+                Ok(()) => serde_json::json!({"ok": true, "path": params.path, "tier": tier.label()}).to_string(),
+                Err(e) => format!("Error: {:#}", e),
+            }
+        }
+    }
+
+    #[tool(description = "Show confidence decay report for all pages. Returns JSON array of {path, tier, base_confidence, effective_confidence, days_since_update, is_stale}.")]
+    fn apply_decay(&self) -> String {
+        match indexer::compute_decay_report(&self.wiki_root, 0.3) {
+            Ok(report) => {
+                let out: Vec<_> = report.iter().map(|r| serde_json::json!({
+                    "path": r.path,
+                    "tier": r.tier,
+                    "base_confidence": r.base_confidence,
+                    "effective_confidence": r.effective_confidence,
+                    "days_since_update": r.days_since_update,
+                    "is_stale": r.is_stale,
+                })).collect();
+                serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
+            }
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    // ── Entity tools ──────────────────────────────────────────────────────────
+
+    #[tool(description = "Add or update an extracted entity. If id already exists, merges pages and attributes. Returns the upserted entity as JSON.")]
+    fn add_entity(&self, #[tool(aggr)] params: AddEntityParams) -> String {
+        let attrs: HashMap<String, String> = match &params.attributes {
+            Some(serde_json::Value::Object(map)) => map.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        let today = lifecycle::today();
+        let entity = entities::Entity {
+            id: params.id,
+            name: params.name,
+            entity_type: entities::EntityType::from_str(&params.entity_type),
+            attributes: attrs,
+            pages: params.page.map(|p| vec![p]).unwrap_or_default(),
+            confidence: params.confidence.unwrap_or(0.7),
+            first_seen: today.clone(),
+            last_updated: today,
+        };
+        match entities::upsert_entity(&self.wiki_root, entity) {
+            Ok(e) => serde_json::to_string(&e).unwrap_or_else(|_| "{}".to_string()),
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    #[tool(description = "Add or strengthen a typed relationship between two entities. Relationship types: uses | depends_on | contradicts | caused | fixed | supersedes | owns | mentioned_in | related_to | or any custom string. Returns the relationship as JSON.")]
+    fn add_relationship(&self, #[tool(aggr)] params: AddRelationshipParams) -> String {
+        let rel = entities::TypedRelationship {
+            source: params.source,
+            target: params.target,
+            relationship: entities::RelationshipType::from_str(&params.relationship),
+            confidence: params.confidence.unwrap_or(0.7),
+            sources: params.page.map(|p| vec![p]).unwrap_or_default(),
+            created: lifecycle::today(),
+        };
+        match entities::upsert_relationship(&self.wiki_root, rel) {
+            Ok(r) => serde_json::to_string(&r).unwrap_or_else(|_| "{}".to_string()),
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    #[tool(description = "Search extracted entities by type and/or query string. Returns JSON array of {id, name, entity_type, attributes, pages, confidence}.")]
+    fn get_entities(&self, #[tool(aggr)] params: GetEntitiesParams) -> String {
+        let all = match entities::load_entities(&self.wiki_root) {
+            Ok(e) => e,
+            Err(e) => return format!("Error: {:#}", e),
+        };
+        let type_filter = params.entity_type.as_deref().map(entities::EntityType::from_str);
+        let found = entities::search_entities(&all, type_filter.as_ref(), params.query.as_deref());
+        serde_json::to_string(&found).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    #[tool(description = "BFS traversal of the entity relationship graph. Returns reachable entities with hop count. Optionally filter by relationship type.")]
+    fn graph_traverse(&self, #[tool(aggr)] params: GraphTraverseParams) -> String {
+        let ents = match entities::load_entities(&self.wiki_root) {
+            Ok(e) => e,
+            Err(e) => return format!("Error: {:#}", e),
+        };
+        let rels = match entities::load_relationships(&self.wiki_root) {
+            Ok(r) => r,
+            Err(e) => return format!("Error: {:#}", e),
+        };
+        let rel_filter = params.relationship.as_deref()
+            .map(entities::RelationshipType::from_str);
+        let max_hops = params.max_hops.unwrap_or(2);
+        let result = entities::traverse(&ents, &rels, &params.start, rel_filter.as_ref(), max_hops);
+        let out: Vec<_> = result.iter().map(|(e, hop)| serde_json::json!({
+            "id": e.id,
+            "name": e.name,
+            "entity_type": e.entity_type.label(),
+            "hop": hop,
+            "confidence": e.confidence,
+        })).collect();
+        serde_json::to_string(&out).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    // ── Phase 2: session, consolidation, insight ──────────────────────────────
+
+    #[tool(description = "Call at the start of every session. Returns: today's date, recent working-memory pages (newest first), pages needing attention (stale or superseded), and total wiki size. Use this context to orient yourself without reading the whole wiki.")]
+    fn session_start(&self) -> String {
+        let metas = indexer::load_meta(&self.wiki_root).unwrap_or_default();
+        let today = lifecycle::today();
+
+        // Working-memory pages, newest first
+        let mut working: Vec<&indexer::FileMeta> = metas
+            .iter()
+            .filter(|m| {
+                m.tier == indexer::MemoryTier::Working && m.superseded_by.is_none()
+            })
+            .collect();
+        working.sort_by(|a, b| {
+            let a_d = a.updated.as_deref().or(a.created.as_deref()).unwrap_or("0");
+            let b_d = b.updated.as_deref().or(b.created.as_deref()).unwrap_or("0");
+            b_d.cmp(a_d)
+        });
+
+        // Pages that need attention: stale higher-tier pages
+        let attention: Vec<_> = metas
+            .iter()
+            .filter(|m| {
+                m.tier != indexer::MemoryTier::Working && lifecycle::is_stale(m, 0.3)
+            })
+            .take(5)
+            .collect();
+
+        serde_json::json!({
+            "today": today,
+            "total_pages": metas.len(),
+            "working_memory": working.iter().take(10).map(|m| serde_json::json!({
+                "path": m.path,
+                "title": m.title,
+                "description": m.description,
+                "updated": m.updated.as_deref().or(m.created.as_deref()),
+                "effective_confidence": lifecycle::effective_confidence(m),
+            })).collect::<Vec<_>>(),
+            "attention_needed": attention.iter().map(|m| serde_json::json!({
+                "path": m.path,
+                "title": m.title,
+                "tier": m.tier.label(),
+                "effective_confidence": lifecycle::effective_confidence(m),
+            })).collect::<Vec<_>>(),
+        })
+        .to_string()
+    }
+
+    #[tool(description = "Call at the end of every session. Saves a summary page to working memory (wiki/sessions/YYYY-MM-DD.md). Include decisions made, bugs found, patterns observed, anything worth remembering next session.")]
+    fn session_end(&self, #[tool(aggr)] params: SessionEndParams) -> String {
+        let today = lifecycle::today();
+        let slug = slugify(&params.summary);
+        let path = format!("wiki/sessions/{}-{}.md", today, slug);
+
+        let tags = params.tags.unwrap_or_else(|| vec!["session".to_string()]);
+        let short_desc: String = params.summary.chars().take(200).collect();
+        let title = format!("Session {}", today);
+
+        let mut content = make_frontmatter(&title, &short_desc, &tags, 0.7);
+        content.push_str(&format!("\n{}\n", params.summary));
+
+        match writer::write_page(&self.wiki_root, &path, &content) {
+            Ok(r) => serde_json::json!({
+                "filed": true,
+                "created": r.created,
+                "path": r.path,
+            })
+            .to_string(),
+            Err(e) => format!("Error: {:#}", e),
+        }
+    }
+
+    #[tool(description = "Return candidate pages for consolidation from a given memory tier. After calling this, read each page, write ONE consolidated page at a higher tier, then call supersede() on each original. Workflow: get_consolidation_candidates → read each → write consolidated → supersede originals → promote_tier consolidated page.")]
+    fn get_consolidation_candidates(&self, #[tool(aggr)] params: ConsolidateParams) -> String {
+        let from = params
+            .from_tier
+            .as_deref()
+            .and_then(indexer::MemoryTier::from_str)
+            .unwrap_or(indexer::MemoryTier::Working);
+        let max = params.max_items.unwrap_or(20);
+
+        let metas = indexer::load_meta(&self.wiki_root).unwrap_or_default();
+        let mut candidates: Vec<&indexer::FileMeta> = metas
+            .iter()
+            .filter(|m| m.tier == from && m.superseded_by.is_none())
+            .collect();
+
+        // Prioritise pages with lowest effective confidence (most decayed first)
+        candidates.sort_by(|a, b| {
+            lifecycle::effective_confidence(a)
+                .partial_cmp(&lifecycle::effective_confidence(b))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let out: Vec<_> = candidates.iter().take(max).map(|m| serde_json::json!({
+            "path": m.path,
+            "title": m.title,
+            "description": m.description,
+            "effective_confidence": lifecycle::effective_confidence(m),
+            "days_since_update": lifecycle::days_since(
+                m.updated.as_deref().or(m.created.as_deref()).unwrap_or("")
+            ),
+        })).collect();
+
+        serde_json::json!({
+            "from_tier": from.label(),
+            "count": out.len(),
+            "candidates": out,
+            "next_steps": format!(
+                "1. Read each page with read(). 2. Write ONE consolidated page with write(). 3. Call supersede(old, new) for each original. 4. Call promote_tier(new_page, '{}') to set its tier.",
+                match from {
+                    indexer::MemoryTier::Working => "episodic",
+                    indexer::MemoryTier::Episodic => "semantic",
+                    _ => "procedural",
+                }
+            ),
+        })
+        .to_string()
+    }
+
+    #[tool(description = "File a synthesized answer back to the wiki as an insight page (wiki/insights/YYYY-MM-DD-slug.md). Only filed if score ≥ min_score (default 0.7). Use when you synthesised an answer from multiple sources that deserves to exist as a standalone fact.")]
+    fn file_insight(&self, #[tool(aggr)] params: FileInsightParams) -> String {
+        let threshold = params.min_score.unwrap_or(0.7);
+        if params.score < threshold {
+            return serde_json::json!({
+                "filed": false,
+                "reason": format!("score {:.2} is below threshold {:.2}", params.score, threshold),
+            })
+            .to_string();
+        }
+
+        let today = lifecycle::today();
+        let slug = slugify(&params.query);
+        let path = format!("wiki/insights/{}-{}.md", today, slug);
+
+        let tags = params.tags.unwrap_or_else(|| vec!["insight".to_string()]);
+        let short_desc: String = params.query.chars().take(200).collect();
+
+        let mut content = make_frontmatter(&params.query, &short_desc, &tags, params.score);
+        content.push_str(&format!(
+            "\n## Question\n\n{}\n\n## Answer\n\n{}\n",
+            params.query, params.answer
+        ));
+
+        match writer::write_page(&self.wiki_root, &path, &content) {
+            Ok(r) => serde_json::json!({
+                "filed": true,
+                "created": r.created,
+                "path": r.path,
+                "score": params.score,
+            })
+            .to_string(),
+            Err(e) => format!("Error: {:#}", e),
+        }
     }
 
     #[tool(description = "Read a wiki page. Returns full markdown content, or only the named section if 'section' is provided. Returns an error message if the file is not found.")]

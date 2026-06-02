@@ -1,5 +1,8 @@
+mod entities;
+mod graph;
 mod indexer;
 mod inverted;
+mod lifecycle;
 mod mcp;
 mod parser;
 mod search;
@@ -60,6 +63,22 @@ enum Commands {
         /// Use semantic-only vector search
         #[arg(long)]
         semantic: bool,
+
+        /// Expand results via the wiki link graph (option 1)
+        #[arg(long)]
+        graph: bool,
+
+        /// Number of BFS hops from seed results (requires --graph, default: 1)
+        #[arg(long, default_value = "1")]
+        hops: usize,
+
+        /// Also follow backlinks during graph expansion (requires --graph)
+        #[arg(long)]
+        backlinks: bool,
+
+        /// Use semantic similarity edges in addition to wiki links (requires --graph)
+        #[arg(long)]
+        similarity: bool,
     },
 
     /// Read a wiki page
@@ -92,6 +111,79 @@ enum Commands {
         path: String,
         /// Path to a local file containing the page content
         content_file: String,
+    },
+
+    /// Mark an older page as superseded by a newer one
+    Supersede {
+        /// Path of the page being replaced (relative to wiki root)
+        old_path: String,
+        /// Path of the newer page that replaces it
+        new_path: String,
+    },
+
+    /// Show how confidence has decayed across all pages
+    Decay {
+        /// Stale threshold: pages below this effective confidence are marked stale (default: 0.3)
+        #[arg(long, default_value = "0.3")]
+        threshold: f64,
+    },
+
+    /// List pages whose effective confidence is below the stale threshold
+    Stale {
+        /// Confidence threshold (default: 0.3)
+        #[arg(long, default_value = "0.3")]
+        threshold: f64,
+    },
+
+    /// Set the memory tier of a page (working | episodic | semantic | procedural)
+    Promote {
+        /// Path to the wiki page
+        path: String,
+        /// Target tier
+        tier: String,
+    },
+
+    /// Load session context — recent working memory, stale pages, wiki stats
+    SessionStart,
+
+    /// Save a session summary to working memory (wiki/sessions/YYYY-MM-DD.md)
+    SessionEnd {
+        /// What happened: decisions, discoveries, bugs, patterns
+        summary: String,
+    },
+
+    /// List pages ready to be consolidated into a higher memory tier
+    Consolidate {
+        /// Source tier: working | episodic | semantic (default: working)
+        #[arg(long, default_value = "working")]
+        from: String,
+        /// Max pages to show (default: 20)
+        #[arg(long, default_value = "20")]
+        max: usize,
+    },
+
+    /// File a synthesized answer to the wiki (wiki/insights/YYYY-MM-DD-slug.md)
+    FileInsight {
+        /// The question or topic
+        query: String,
+        /// The answer to preserve
+        answer: String,
+        /// Quality score 0.0–1.0 (must be ≥ min-score to file)
+        #[arg(long, default_value = "0.8")]
+        score: f64,
+        /// Minimum score threshold (default: 0.7)
+        #[arg(long, default_value = "0.7")]
+        min_score: f64,
+    },
+
+    /// List extracted entities, optionally filtered by type or query
+    Entities {
+        /// Filter by type: person | project | library | concept | file | decision | bug
+        #[arg(long)]
+        r#type: Option<String>,
+        /// Filter by name or attribute value (case-insensitive substring)
+        #[arg(long)]
+        query: Option<String>,
     },
 
     /// Register llmwiki as an MCP server for Claude Desktop and/or Claude Code
@@ -210,19 +302,26 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
             query,
             keyword,
             semantic,
+            graph,
+            hops,
+            backlinks,
+            similarity,
         } => {
             let all_meta = indexer::load_meta(&wiki_root)?;
+            // Build graph from meta before consuming the Vec into a HashMap
+            let page_graph = if graph {
+                Some(crate::graph::build_graph_from_meta(&all_meta))
+            } else {
+                None
+            };
             let meta_map: HashMap<String, indexer::FileMeta> =
                 all_meta.into_iter().map(|m| (m.path.clone(), m)).collect();
 
             let raw: Vec<(String, f32)> = if keyword {
-                // Keyword-only (BM25)
                 inverted::keyword_search(&wiki_root, &query, 10)?
             } else if semantic {
-                // Semantic-only (vector)
                 crate::semantic::semantic_search(&wiki_root, &query, 10)?
             } else {
-                // Hybrid (default): RRF fusion of keyword + semantic
                 let kw_raw = inverted::keyword_search(&wiki_root, &query, 10)
                     .unwrap_or_default();
                 let sem_raw = crate::semantic::semantic_search(&wiki_root, &query, 10)
@@ -235,28 +334,66 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
                 return Ok(());
             }
 
-            let results: Vec<search::SearchResult> = raw
-                .into_iter()
+            // Build direct results first
+            let mut results: Vec<search::SearchResult> = raw
+                .iter()
                 .enumerate()
                 .map(|(i, (path, score))| {
-                    let description = meta_map
-                        .get(&path)
-                        .map(|m| m.description.clone())
-                        .unwrap_or_default();
+                    let meta = meta_map.get(path);
+                    let description = meta.map(|m| m.description.clone()).unwrap_or_default();
                     let match_locations = if !semantic {
-                        inverted::get_match_locations(&wiki_root, &path, &query)
+                        inverted::get_match_locations(&wiki_root, path, &query)
                     } else {
                         vec![]
                     };
+                    let tier = meta.map(|m| m.tier.label().to_string());
+                    let superseded = meta.and_then(|m| m.superseded_by.as_ref()).is_some();
                     search::SearchResult {
                         rank: i + 1,
-                        path,
-                        score,
+                        path: path.clone(),
+                        score: *score,
                         description,
                         match_locations,
+                        graph_hop: None,
+                        tier,
+                        superseded,
                     }
                 })
                 .collect();
+
+            // Graph expansion
+            if let Some(pg) = page_graph {
+                let seed_set: std::collections::HashSet<&str> =
+                    raw.iter().map(|(p, _)| p.as_str()).collect();
+                let expanded =
+                    crate::graph::graph_expand(&pg, &raw, hops, backlinks, similarity);
+                for (path, score, hop) in expanded {
+                    if !seed_set.contains(path.as_str()) {
+                        let description = meta_map
+                            .get(&path)
+                            .map(|m| m.description.clone())
+                            .unwrap_or_default();
+                        let tier = meta_map.get(&path).map(|m| m.tier.label().to_string());
+                        let superseded = meta_map.get(&path).and_then(|m| m.superseded_by.as_ref()).is_some();
+                        results.push(search::SearchResult {
+                            rank: 0,
+                            path,
+                            score,
+                            description,
+                            match_locations: vec![],
+                            graph_hop: Some(hop),
+                            tier,
+                            superseded,
+                        });
+                    }
+                }
+                results.sort_by(|a, b| {
+                    b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal)
+                });
+                for (i, r) in results.iter_mut().enumerate() {
+                    r.rank = i + 1;
+                }
+            }
 
             println!("{}", search::format_results(&results));
         }
@@ -309,6 +446,183 @@ async fn run(command: Commands, wiki_root: PathBuf) -> Result<()> {
                 }
             });
             mcp::run_mcp_server(wiki_root).await?;
+        }
+
+        Commands::Supersede { old_path, new_path } => {
+            indexer::apply_supersession(&wiki_root, &old_path, &new_path)?;
+            println!("Marked {} as superseded by {}.", old_path, new_path);
+        }
+
+        Commands::Decay { threshold } => {
+            let report = indexer::compute_decay_report(&wiki_root, threshold)?;
+            if report.is_empty() {
+                println!("No indexed pages found.");
+                return Ok(());
+            }
+            println!("{:<50} {:>8} {:>8} {:>8} {:>10}",
+                "page", "base", "effect.", "days", "tier");
+            println!("{}", "-".repeat(90));
+            for r in &report {
+                let stale_marker = if r.is_stale { " ← STALE" } else { "" };
+                println!("{:<50} {:>7.2} {:>7.2} {:>8.0} {:>10}{}",
+                    r.path, r.base_confidence, r.effective_confidence,
+                    r.days_since_update, r.tier, stale_marker);
+            }
+            let stale = report.iter().filter(|r| r.is_stale).count();
+            println!("\n{} pages total, {} stale (threshold: {:.2})", report.len(), stale, threshold);
+        }
+
+        Commands::Stale { threshold } => {
+            let report = indexer::compute_decay_report(&wiki_root, threshold)?;
+            let stale: Vec<_> = report.iter().filter(|r| r.is_stale).collect();
+            if stale.is_empty() {
+                println!("No stale pages below threshold {:.2}.", threshold);
+                return Ok(());
+            }
+            for r in &stale {
+                let reason = if r.effective_confidence < threshold {
+                    format!("confidence {:.2} (decayed from {:.2})", r.effective_confidence, r.base_confidence)
+                } else {
+                    "explicitly superseded".to_string()
+                };
+                println!("{} — {}", r.path, reason);
+            }
+            println!("\n{} stale page(s) found.", stale.len());
+        }
+
+        Commands::Promote { path, tier } => {
+            let tier = indexer::MemoryTier::from_str(&tier)
+                .ok_or_else(|| anyhow::anyhow!("Unknown tier '{}'. Use: working | episodic | semantic | procedural", tier))?;
+            indexer::set_tier(&wiki_root, &path, tier.clone())?;
+            println!("Promoted {} to tier '{}'.", path, tier.label());
+        }
+
+        Commands::SessionStart => {
+            let metas = indexer::load_meta(&wiki_root)?;
+            let today = lifecycle::today();
+
+            let mut working: Vec<&indexer::FileMeta> = metas
+                .iter()
+                .filter(|m| {
+                    m.tier == indexer::MemoryTier::Working && m.superseded_by.is_none()
+                })
+                .collect();
+            working.sort_by(|a, b| {
+                let a_d = a.updated.as_deref().or(a.created.as_deref()).unwrap_or("0");
+                let b_d = b.updated.as_deref().or(b.created.as_deref()).unwrap_or("0");
+                b_d.cmp(a_d)
+            });
+
+            let attention: Vec<_> = metas
+                .iter()
+                .filter(|m| lifecycle::is_stale(m, 0.3) && m.tier != indexer::MemoryTier::Working)
+                .take(5)
+                .collect();
+
+            println!("Session: {}", today);
+            println!("Wiki: {} pages total\n", metas.len());
+
+            if !working.is_empty() {
+                println!("Working memory ({} pages):", working.len());
+                for m in working.iter().take(10) {
+                    let eff = lifecycle::effective_confidence(m);
+                    println!("  [{:.2}] {} — {}", eff, m.path, m.description);
+                }
+            }
+            if !attention.is_empty() {
+                println!("\nNeeds attention:");
+                for m in &attention {
+                    println!("  [{}] {} (conf {:.2})", m.tier.label(), m.path, lifecycle::effective_confidence(m));
+                }
+            }
+        }
+
+        Commands::SessionEnd { summary } => {
+            let today = lifecycle::today();
+            let slug: String = summary.to_lowercase().chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>()
+                .join("-").chars().take(50).collect();
+            let path = format!("wiki/sessions/{}-{}.md", today, slug);
+            let short_desc: String = summary.chars().take(200).collect();
+            let content = format!(
+                "---\ntitle: \"Session {today}\"\ndescription: \"{short_desc}\"\ntags:\n  - session\nconfidence: 0.70\n---\n\n{summary}\n"
+            );
+            let result = writer::write_page(&wiki_root, &path, &content)?;
+            let action = if result.created { "Created" } else { "Updated" };
+            println!("{}: {}", action, result.path);
+        }
+
+        Commands::Consolidate { from, max } => {
+            let tier = indexer::MemoryTier::from_str(&from)
+                .ok_or_else(|| anyhow::anyhow!("Unknown tier '{}'. Use: working | episodic | semantic", from))?;
+            let metas = indexer::load_meta(&wiki_root)?;
+            let mut candidates: Vec<&indexer::FileMeta> = metas.iter()
+                .filter(|m| m.tier == tier && m.superseded_by.is_none())
+                .collect();
+            candidates.sort_by(|a, b| {
+                lifecycle::effective_confidence(a)
+                    .partial_cmp(&lifecycle::effective_confidence(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let shown: Vec<_> = candidates.iter().take(max).collect();
+            if shown.is_empty() {
+                println!("No '{}' tier pages found.", from);
+                return Ok(());
+            }
+            println!("{} candidates from '{}' tier (lowest confidence first):\n", shown.len(), from);
+            for m in &shown {
+                println!("  [{:.2}] {}", lifecycle::effective_confidence(m), m.path);
+                println!("    {}", m.description);
+            }
+            let next_tier = match tier {
+                indexer::MemoryTier::Working => "episodic",
+                indexer::MemoryTier::Episodic => "semantic",
+                _ => "procedural",
+            };
+            println!("\nNext steps: read each page, write ONE consolidated page, call `supersede` on originals, then `promote` to '{}'.", next_tier);
+        }
+
+        Commands::FileInsight { query, answer, score, min_score } => {
+            if score < min_score {
+                println!("Not filed: score {:.2} is below threshold {:.2}.", score, min_score);
+                return Ok(());
+            }
+            let today = lifecycle::today();
+            let slug: String = query.to_lowercase().chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>()
+                .split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>()
+                .join("-").chars().take(50).collect();
+            let path = format!("wiki/insights/{}-{}.md", today, slug);
+            let short_desc: String = query.chars().take(200).collect();
+            let content = format!(
+                "---\ntitle: \"{query}\"\ndescription: \"{short_desc}\"\ntags:\n  - insight\nconfidence: {score:.2}\n---\n\n## Question\n\n{query}\n\n## Answer\n\n{answer}\n"
+            );
+            let result = writer::write_page(&wiki_root, &path, &content)?;
+            let action = if result.created { "Filed" } else { "Updated" };
+            println!("{}: {} (score: {:.2})", action, result.path, score);
+        }
+
+        Commands::Entities { r#type, query } => {
+            let entity_type = r#type.as_deref().map(entities::EntityType::from_str);
+            let all = entities::load_entities(&wiki_root)?;
+            let found = entities::search_entities(&all, entity_type.as_ref(), query.as_deref());
+            if found.is_empty() {
+                println!("No entities found.");
+                return Ok(());
+            }
+            for e in found {
+                let attrs: Vec<String> = e.attributes.iter()
+                    .map(|(k, v)| format!("{}={}", k, v))
+                    .collect();
+                let attrs_str = if attrs.is_empty() { String::new() } else { format!("  {{{}}}", attrs.join(", ")) };
+                println!("[{}] {}  ({}){}", e.entity_type.label(), e.name, e.id, attrs_str);
+                if !e.pages.is_empty() {
+                    println!("  pages: {}", e.pages.join(", "));
+                }
+            }
         }
 
         Commands::SetupClaude {

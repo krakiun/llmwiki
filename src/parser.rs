@@ -119,6 +119,52 @@ pub fn extract_section(content: &str, heading: &str) -> Option<String> {
     }
 }
 
+/// Extract all internal links from markdown content.
+/// Handles `[[WikiLinks]]`, `[[Page|alias]]`, and `[text](path.md)` patterns.
+/// Returns raw link targets (without resolution or .md normalisation).
+pub fn extract_links(content: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    let body = strip_frontmatter(content);
+
+    // 1. Scan for [[wikilinks]] and [[page|alias]]
+    let mut rest = body;
+    while let Some(open) = rest.find("[[") {
+        rest = &rest[open + 2..];
+        if let Some(close) = rest.find("]]") {
+            let inner = &rest[..close];
+            // Guard against multi-line or empty targets
+            if !inner.is_empty() && !inner.contains('\n') {
+                let page = inner.split('|').next().unwrap_or(inner).trim();
+                if !page.is_empty() {
+                    links.push(page.to_string());
+                }
+            }
+            rest = &rest[close + 2..];
+        } else {
+            break;
+        }
+    }
+
+    // 2. Extract [text](path.md) via pulldown_cmark (standard markdown links)
+    for event in Parser::new_ext(body, Options::empty()) {
+        if let Event::Start(Tag::Link { dest_url, .. }) = event {
+            let href = dest_url.as_ref();
+            // Strip fragment (#section) before checking extension
+            let href = href.split('#').next().unwrap_or(href);
+            if href.ends_with(".md")
+                && !href.starts_with("http://")
+                && !href.starts_with("https://")
+            {
+                // Strip leading ./ — resolve_link handles the rest
+                let normalized = href.trim_start_matches("./");
+                links.push(normalized.to_string());
+            }
+        }
+    }
+
+    links
+}
+
 fn heading_level_num(level: HeadingLevel) -> u8 {
     match level {
         HeadingLevel::H1 => 1,
@@ -180,5 +226,28 @@ Details content here.
     fn test_parse_missing_title() {
         let bad = "---\ndescription: foo\n---\n";
         assert!(parse_frontmatter(bad).is_err());
+    }
+
+    #[test]
+    fn test_extract_links_wikilinks() {
+        let content = "---\ntitle: T\ndescription: D\ntags: []\n---\n\nSee [[Chloroplast]] and [[Other Page|alias]].\n";
+        let links = extract_links(content);
+        assert!(links.contains(&"Chloroplast".to_string()));
+        assert!(links.contains(&"Other Page".to_string()));
+    }
+
+    #[test]
+    fn test_extract_links_markdown() {
+        let content = "---\ntitle: T\ndescription: D\ntags: []\n---\n\n[see](./details.md) and [also](../bio/cell.md).\n";
+        let links = extract_links(content);
+        assert!(links.contains(&"details.md".to_string()));
+        assert!(links.contains(&"../bio/cell.md".to_string()));
+    }
+
+    #[test]
+    fn test_extract_links_ignores_external() {
+        let content = "---\ntitle: T\ndescription: D\ntags: []\n---\n\n[link](https://example.com) and [ref](page.txt).\n";
+        let links = extract_links(content);
+        assert!(links.is_empty());
     }
 }
